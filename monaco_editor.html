@@ -1,0 +1,527 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8"/>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  html, body { width:100%; height:100%; overflow:hidden; background:transparent; }
+  #container { width:100%; height:100%; background:transparent; }
+  #loading {
+    position:fixed; inset:0; background:#09060F80;
+    display:flex; align-items:center; justify-content:center;
+    flex-direction:column; gap:12px; z-index:9999;
+    transition: opacity 0.4s ease;
+  }
+  #loading .spinner {
+    width:30px; height:30px; border:2px solid #1A1535;
+    border-top-color:#8B5CF6; border-radius:50%;
+    animation: spin 0.8s linear infinite;
+  }
+  #loading .msg { color:#3A3560; font-family:Consolas,monospace; font-size:11px; }
+  @keyframes spin { to { transform:rotate(360deg); } }
+</style>
+</head>
+<body>
+<div id="loading">
+  <div class="spinner"></div>
+  <div class="msg">Loading editor…</div>
+</div>
+<div id="container"></div>
+
+<script>
+(function() {
+  'use strict';
+
+  var LOADER_URL = 'https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.45.0/min/vs/loader.min.js';
+  var VS_PATH    = 'https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.45.0/min/vs';
+
+  // ── Per-tab model registry ────────────────────────────────────────────────
+  // Key: tabId (string), Value: ITextModel
+  var _models = {};
+  var _currentTabId = '';
+  var _editor = null;
+  var _ready = false;
+  var _suppressChanged = false;
+
+  // ── WebView2 bridge ───────────────────────────────────────────────────────
+  function post(obj) {
+    try {
+      var msg = typeof obj === 'string' ? obj : JSON.stringify(obj);
+      if (window.chrome && window.chrome.webview)
+        window.chrome.webview.postMessage(msg);
+    } catch(e) {}
+  }
+
+  function hideLoader() {
+    var el = document.getElementById('loading');
+    if (el) {
+      el.style.opacity = '0';
+      setTimeout(function(){ if (el.parentNode) el.parentNode.removeChild(el); }, 450);
+    }
+  }
+
+  // ── Builtins / keywords ───────────────────────────────────────────────────
+  var BUILTINS = [
+    'print','warn','error','assert','pcall','xpcall','pairs','ipairs','next',
+    'select','type','typeof','tostring','tonumber','rawget','rawset','rawequal',
+    'rawlen','setmetatable','getmetatable','unpack','require','load','loadstring',
+    'dofile','loadfile','collectgarbage','tick','time','wait','delay','spawn',
+    'task','game','workspace','script','plugin','shared',
+    'Instance','Vector2','Vector3','CFrame','Color3','UDim','UDim2',
+    'BrickColor','Ray','Region3','TweenInfo','NumberRange','NumberSequence',
+    'ColorSequence','Rect','Random','Enum',
+    'RunService','Players','UserInputService','TweenService','Lighting',
+    'ReplicatedStorage','ServerStorage','ServerScriptService','StarterGui',
+    'StarterPack','StarterPlayer','Teams','SoundService','PhysicsService',
+    'CollectionService','DataStoreService','HttpService','MarketplaceService',
+    'PathfindingService','PolicyService','TextService','VRService',
+    'FindFirstChild','FindFirstChildOfClass','FindFirstChildWhichIsA',
+    'FindFirstAncestor','FindFirstAncestorOfClass','FindFirstAncestorWhichIsA',
+    'GetChildren','GetDescendants','GetService','WaitForChild',
+    'IsA','IsDescendantOf','IsAncestorOf','Clone','Destroy','Remove',
+    'Connect','Once','Wait','Fire','Invoke',
+    'GetPropertyChangedSignal','GetAttributeChangedSignal',
+    'GetAttribute','SetAttribute','GetAttributes',
+    'getgenv','getrenv','getfenv','setfenv',
+    'getrawmetatable','setrawmetatable','hookfunction','hookmetamethod',
+    'newcclosure','newlclosure','iscclosure','islclosure',
+    'checkcaller','getscriptclosure','getscripts','getloadedmodules',
+    'getrunningscripts','getsenv','getconnections','getinstances',
+    'getnilinstances','getscriptbytecode','decompile',
+    'getupvalues','setupvalue','getupvalue','getconstants','setconstant','getconstant',
+    'getprotos','getproto','getstack','setstack','getinfo',
+    'isreadonly','makereadonly','makewriteable','fullnameof','classnameof','identifyexecutor',
+    'iswindowactive','isrbxactive',
+    'mouse1click','mouse1press','mouse1release','mouse2click','mouse2press','mouse2release',
+    'mousemoverel','mousemoveabs','mousescroll','keypress','keyrelease',
+    'sendnotification','queueonteleport',
+    'readfile','writefile','appendfile','listfiles','isfile','isfolder',
+    'makefolder','delfolder','delfile',
+    'request','httpget','httppost','syn',
+    'rconsoleprint','rconsoleerr','rconsolewarn','rconsoleclear',
+    'rconsoleclose','rconsolecreate','rconsolename','rconsoleinput',
+    'firetouchinterest','fireproximityprompt','fireclickdetector',
+  ];
+
+  var LUA_KEYWORDS = [
+    'and','break','do','else','elseif','end','false','for',
+    'function','goto','if','in','local','nil','not','or',
+    'repeat','return','then','true','until','while'
+  ];
+
+  // ── Loader ────────────────────────────────────────────────────────────────
+  function loadScript(src, cb) {
+    var s = document.createElement('script');
+    s.src = src;
+    s.onload  = cb;
+    s.onerror = function() { cb(new Error('load failed')); };
+    document.head.appendChild(s);
+  }
+
+  loadScript(LOADER_URL, function(err) {
+    if (err) {
+      var el = document.querySelector('#loading .msg');
+      if (el) el.textContent = 'Network error — retrying…';
+      setTimeout(function() { loadScript(LOADER_URL, init); }, 2000);
+      return;
+    }
+    init();
+  });
+
+  function init() {
+    require.config({ paths: { vs: VS_PATH } });
+    require(['vs/editor/editor.main'], function() {
+      setupLanguage();
+      setupThemes();
+      createEditor();
+      hideLoader();
+      setTimeout(function() { post({ type: 'ready' }); _ready = true; }, 300);
+    });
+  }
+
+  // ── Language ──────────────────────────────────────────────────────────────
+  function setupLanguage() {
+    monaco.languages.register({ id: 'lua-wheel' });
+
+    monaco.languages.setLanguageConfiguration('lua-wheel', {
+      comments: { lineComment: '--', blockComment: ['--[[', ']]'] },
+      brackets: [['(',')'],['[',']'],['{','}']],
+      autoClosingPairs: [
+        {open:'(',close:')'},{open:'[',close:']'},{open:'{',close:'}'},
+        {open:'"',close:'"',notIn:['string','comment']},
+        {open:"'",close:"'",notIn:['string','comment']},
+      ],
+      surroundingPairs: [
+        {open:'(',close:')'},{open:'[',close:']'},{open:'{',close:'}'},
+        {open:'"',close:'"'},{open:"'",close:"'"},
+      ],
+      wordPattern: /[a-zA-Z_]\w*/,
+      indentationRules: {
+        increaseIndentPattern: /^\s*(function|do|then|else|repeat|--\[\[.*)\s*$/,
+        decreaseIndentPattern: /^\s*(end|until|else|elseif)\b/,
+      },
+      onEnterRules: [
+        {
+          beforeText: /\b(function|do|then|else|repeat)\b.*$/,
+          action: { indentAction: monaco.languages.IndentAction.Indent }
+        },
+      ],
+    });
+
+    monaco.languages.setMonarchTokensProvider('lua-wheel', {
+      keywords: LUA_KEYWORDS,
+      builtins: BUILTINS.filter(function(b){ return b.indexOf('.') < 0; }),
+      tokenizer: {
+        root: [
+          [/--\[\[/, 'comment.block', '@blockComment'],
+          [/--.*$/, 'comment'],
+          [/"(?:[^"\\]|\\.)*"/, 'string'],
+          [/'(?:[^'\\]|\\.)*'/, 'string'],
+          [/\[\[/, 'string.block', '@blockString'],
+          [/0x[0-9a-fA-F]+/, 'number.hex'],
+          [/\d+\.?\d*([eE][+-]?\d+)?/, 'number'],
+          [/[{}()\[\]]/, 'delimiter.bracket'],
+          [/[<>]=?|==|~=|\.\.\.?|[+\-*\/%^#&|~]/, 'operator'],
+          [/[;:,.]/, 'delimiter'],
+          [/[a-zA-Z_]\w*/, {
+            cases: {
+              '@keywords': 'keyword',
+              '@builtins': 'function.builtin',
+              '@default': 'identifier',
+            }
+          }],
+          [/\s+/, 'white'],
+        ],
+        blockComment: [
+          [/\]\]/, 'comment.block', '@pop'],
+          [/./, 'comment.block'],
+        ],
+        blockString: [
+          [/\]\]/, 'string.block', '@pop'],
+          [/./, 'string.block'],
+        ],
+      },
+    });
+
+    monaco.languages.registerCompletionItemProvider('lua-wheel', {
+      provideCompletionItems: function(model, position) {
+        var word = model.getWordUntilPosition(position);
+        var range = {
+          startLineNumber: position.lineNumber,
+          endLineNumber:   position.lineNumber,
+          startColumn:     word.startColumn,
+          endColumn:       word.endColumn,
+        };
+        var suggestions = [];
+        BUILTINS.forEach(function(b) {
+          suggestions.push({
+            label: b, kind: monaco.languages.CompletionItemKind.Function,
+            insertText: b, range: range,
+          });
+        });
+        LUA_KEYWORDS.forEach(function(k) {
+          suggestions.push({
+            label: k, kind: monaco.languages.CompletionItemKind.Keyword,
+            insertText: k, range: range,
+          });
+        });
+        return { suggestions: suggestions };
+      }
+    });
+  }
+
+  // ── Themes ────────────────────────────────────────────────────────────────
+  function setupThemes() {
+    monaco.editor.defineTheme('wheelexec-dark', {
+      base: 'vs-dark', inherit: true,
+      rules: [
+        {token:'',                foreground:'C8C4E8', background:'09060F'},
+        {token:'comment',         foreground:'2D2A4A', fontStyle:'italic'},
+        {token:'keyword',         foreground:'7B6FF0', fontStyle:'bold'},
+        {token:'number',          foreground:'9B82F0'},
+        {token:'number.hex',      foreground:'9B82F0'},
+        {token:'string',          foreground:'6EE7B7'},
+        {token:'string.block',    foreground:'6EE7B7'},
+        {token:'function.builtin',foreground:'A78BFA', fontStyle:'bold'},
+        {token:'operator',        foreground:'5B4FA0'},
+        {token:'delimiter',       foreground:'3D3565'},
+        {token:'delimiter.bracket',foreground:'6B60A8'},
+      ],
+      colors: {
+        'editor.background':                   '#09060F',
+        'editor.foreground':                   '#C8C4E8',
+        'editor.lineHighlightBackground':      '#110D20',
+        'editor.selectionBackground':          '#3D2B7040',
+        'editorLineNumber.foreground':         '#282050',
+        'editorLineNumber.activeForeground':   '#6B5BCC',
+        'editorCursor.foreground':             '#9B82F0',
+        'editorGutter.background':             '#07040D',
+        'minimap.background':                  '#09060F80',
+        'editorWidget.background':             '#0F0B1E',
+        'editorWidget.border':                 '#2A2050',
+        'editorSuggestWidget.background':      '#0F0B1E',
+        'editorSuggestWidget.border':          '#2A2050',
+        'editorSuggestWidget.foreground':      '#9090B0',
+        'editorSuggestWidget.selectedBackground':'#1E1840',
+        'editorSuggestWidget.highlightForeground':'#A78BFA',
+        'list.hoverBackground':                '#12102A',
+        'focusBorder':                         '#5B4FA040',
+        'scrollbar.shadow':                    '#00000000',
+        'editorIndentGuide.background':        '#1A1535',
+        'editorIndentGuide.activeBackground':  '#3D2B70',
+      }
+    });
+
+    monaco.editor.defineTheme('wheelexec-purple', {
+      base: 'vs-dark', inherit: true,
+      rules: [
+        {token:'',                foreground:'DDD6FE', background:'0C0818'},
+        {token:'comment',         foreground:'3B1F7A', fontStyle:'italic'},
+        {token:'keyword',         foreground:'A78BFA', fontStyle:'bold'},
+        {token:'number',          foreground:'C4B5FD'},
+        {token:'string',          foreground:'6EE7B7'},
+        {token:'function.builtin',foreground:'E879F9', fontStyle:'bold'},
+        {token:'operator',        foreground:'7C3AED'},
+        {token:'delimiter',       foreground:'4C1D95'},
+      ],
+      colors: {
+        'editor.background':                  '#0C0818',
+        'editor.foreground':                  '#DDD6FE',
+        'editor.lineHighlightBackground':     '#150E28',
+        'editor.selectionBackground':         '#3B1F6A60',
+        'editorLineNumber.foreground':        '#3B1F7A',
+        'editorLineNumber.activeForeground':  '#A78BFA',
+        'editorCursor.foreground':            '#C4B5FD',
+        'editorGutter.background':            '#0A0614',
+        'editorWidget.background':            '#0E0A1E',
+        'editorSuggestWidget.background':     '#0E0A1E',
+        'editorSuggestWidget.border':         '#3D2A6B',
+        'editorSuggestWidget.selectedBackground':'#2D1F4E',
+        'editorSuggestWidget.highlightForeground':'#A78BFA',
+        'scrollbar.shadow':                   '#00000000',
+      }
+    });
+
+    monaco.editor.defineTheme('wheelexec-custom', {
+      base: 'vs-dark', inherit: true, rules: [], colors: {}
+    });
+  }
+
+  // ── Create editor ─────────────────────────────────────────────────────────
+  function createEditor() {
+    _editor = monaco.editor.create(document.getElementById('container'), {
+      model:           null,   // no model initially — set per-tab
+      language:        'lua-wheel',
+      theme:           'wheelexec-dark',
+      fontSize:        13,
+      fontFamily:      '"Cascadia Code","Fira Code","JetBrains Mono",Consolas,monospace',
+      fontLigatures:   true,
+      lineNumbers:     'on',
+      lineNumbersMinChars: 3,
+      glyphMargin:     false,
+      folding:         true,
+      foldingStrategy: 'indentation',
+      showFoldingControls: 'always',
+      minimap:         { enabled: false },
+      scrollBeyondLastLine: false,
+      wordWrap:        'off',
+      automaticLayout: true,
+      tabSize:         4,
+      insertSpaces:    true,
+      detectIndentation: true,
+      bracketPairColorization: { enabled: true },
+      matchBrackets:   'always',
+      renderWhitespace:'none',
+      cursorBlinking:  'smooth',
+      cursorSmoothCaretAnimation: 'on',
+      smoothScrolling: true,
+      suggest: {
+        showIcons: true, showStatusBar: false, preview: false,
+        filterGraceful: true, snippetsPreventQuickSuggestions: false,
+        showWords: false,
+      },
+      quickSuggestions:      { other: true, comments: false, strings: false },
+      quickSuggestionsDelay: 60,
+      acceptSuggestionOnCommitCharacter: true,
+      acceptSuggestionOnEnter: 'smart',
+      snippetSuggestions:    'top',
+      wordBasedSuggestions:  'off',
+      suggestOnTriggerCharacters: true,
+      autoClosingBrackets:   'always',
+      autoClosingQuotes:     'always',
+      autoSurround:          'languageDefined',
+      multiCursorModifier:   'alt',
+      renderLineHighlight:   'gutter',
+      scrollbar: {
+        vertical: 'visible', horizontal: 'visible',
+        verticalScrollbarSize: 6, horizontalScrollbarSize: 6,
+        useShadows: false,
+      },
+      overviewRulerBorder:  false,
+      overviewRulerLanes:   0,
+      hideCursorInOverviewRuler: true,
+      padding: { top: 10, bottom: 10 },
+    });
+
+    // On content change — post current tab's content
+    _editor.onDidChangeModelContent(function() {
+      if (_suppressChanged) return;
+      post({ type: 'contentChanged', tabId: _currentTabId, value: _editor.getValue() });
+    });
+
+    // Cursor position
+    _editor.onDidChangeCursorPosition(function(e) {
+      post({ type: 'cursorChanged', line: e.position.lineNumber, col: e.position.column });
+    });
+
+    // Hotkeys
+    _editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyF, function() {
+      _editor.getAction('actions.find').run();
+    });
+    _editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyH, function() {
+      _editor.getAction('editor.action.startFindReplaceAction').run();
+    });
+  }
+
+  // ── Helper: get or create a model for a tabId ─────────────────────────────
+  function getOrCreateModel(tabId, initialText) {
+    if (_models[tabId]) return _models[tabId];
+    var uri = monaco.Uri.parse('inmemory://tab/' + tabId);
+    var model = monaco.editor.createModel(
+      initialText != null ? String(initialText) : '',
+      'lua-wheel',
+      uri
+    );
+    _models[tabId] = model;
+    return model;
+  }
+
+  // ── Public API ────────────────────────────────────────────────────────────
+
+  // Switch to a tab. tabId is unique per tab (e.g. "1", "2"…).
+  // initialText is set only if the model is brand new.
+  window.monacoSwitchTab = function(tabId, initialText) {
+    if (!_editor) return;
+    var id = String(tabId);
+    var model = getOrCreateModel(id, initialText);
+    _suppressChanged = true;
+    _currentTabId = id;
+    _editor.setModel(model);
+    _editor.setScrollPosition({ scrollTop: 0, scrollLeft: 0 });
+    _suppressChanged = false;
+  };
+
+  // Update the content of a specific tab's model (without switching to it).
+  window.monacoSetTabContent = function(tabId, text) {
+    if (!_editor) return;
+    var id = String(tabId);
+    var model = getOrCreateModel(id, text);
+    if (model !== _editor.getModel()) {
+      // Not the active tab — just set content on the model directly
+      _suppressChanged = true;
+      model.setValue(text != null ? String(text) : '');
+      _suppressChanged = false;
+    } else {
+      // Active tab — set via editor to preserve undo stack correctly
+      _suppressChanged = true;
+      _editor.setValue(text != null ? String(text) : '');
+      _editor.setScrollPosition({ scrollTop: 0, scrollLeft: 0 });
+      _suppressChanged = false;
+    }
+  };
+
+  // Remove a tab's model when the tab is closed
+  window.monacoCloseTab = function(tabId) {
+    var id = String(tabId);
+    if (_models[id]) {
+      _models[id].dispose();
+      delete _models[id];
+    }
+  };
+
+  // Get the value of the currently active tab
+  window.monacoGetValue = function() {
+    return _editor ? _editor.getValue() : '';
+  };
+
+  // Get the value of a specific tab
+  window.monacoGetTabValue = function(tabId) {
+    var id = String(tabId);
+    if (_models[id]) return _models[id].getValue();
+    return '';
+  };
+
+  // Legacy compat: set value of current tab
+  window.monacoSetValue = function(text, tabId) {
+    if (!_editor) return;
+    var id = tabId != null ? String(tabId) : _currentTabId;
+    if (id && id !== _currentTabId) {
+      window.monacoSwitchTab(id, text);
+    } else {
+      _suppressChanged = true;
+      _editor.setValue(text != null ? String(text) : '');
+      _editor.setScrollPosition({ scrollTop: 0, scrollLeft: 0 });
+      _suppressChanged = false;
+    }
+  };
+
+  window.monacoSetTheme = function(name) {
+    var map = { Dark: 'wheelexec-dark', Purple: 'wheelexec-purple', Custom: 'wheelexec-custom' };
+    monaco.editor.setTheme(map[String(name)] || 'wheelexec-dark');
+  };
+
+  window.monacoSetCustomTheme = function(palette) {
+    try {
+      var p = typeof palette === 'string' ? JSON.parse(palette) : palette;
+      if (!Array.isArray(p) || p.length < 14) return;
+      var bg  = p[2]  || '#09060F';
+      var bgP = p[1]  || '#0F0C1E';
+      var acc = p[8]  || '#8B5CF6';
+      var tx  = p[5]  || '#C8C4E8';
+      var ln  = p[13] || '#2A2548';
+      var brd = p[3]  || '#1E1A35';
+      var sh  = function(h) { return (h||'CCCCDD').replace('#',''); };
+      monaco.editor.defineTheme('wheelexec-custom', {
+        base: 'vs-dark', inherit: true,
+        rules: [
+          {token:'',                foreground:sh(tx),   background:sh(bg)},
+          {token:'comment',         foreground:sh(p[7]), fontStyle:'italic'},
+          {token:'keyword',         foreground:sh(acc),  fontStyle:'bold'},
+          {token:'number',          foreground:sh(p[9])},
+          {token:'string',          foreground:sh(p[6])},
+          {token:'function.builtin',foreground:sh(p[9]), fontStyle:'bold'},
+          {token:'operator',        foreground:sh(p[4])},
+          {token:'delimiter',       foreground:sh(p[7])},
+        ],
+        colors: {
+          'editor.background':                   bg,
+          'editor.foreground':                   tx,
+          'editor.lineHighlightBackground':      p[11] || '#12121E',
+          'editor.selectionBackground':          (p[10]||'#2A2A8A') + '60',
+          'editorLineNumber.foreground':         ln,
+          'editorLineNumber.activeForeground':   acc,
+          'editorCursor.foreground':             acc,
+          'editorGutter.background':             bgP,
+          'editorWidget.background':             bgP,
+          'editorWidget.border':                 brd,
+          'editorSuggestWidget.background':      bgP,
+          'editorSuggestWidget.border':          brd,
+          'editorSuggestWidget.foreground':      p[6] || '#AAAACC',
+          'editorSuggestWidget.selectedBackground': p[11] || '#1A1A3A',
+          'editorSuggestWidget.highlightForeground': acc,
+          'list.hoverBackground':                p[11] || '#14142A',
+          'focusBorder':                         acc + '40',
+          'scrollbar.shadow':                    '#00000000',
+        }
+      });
+      monaco.editor.setTheme('wheelexec-custom');
+    } catch(e) {}
+  };
+
+  window.monacoFocus  = function() { if (_editor) _editor.focus(); };
+  window.monacoLayout = function() { if (_editor) _editor.layout(); };
+
+})();
+</script>
+</body>
+</html>
